@@ -6,7 +6,14 @@ import {
   ShoppingBasket, Sparkles, Sun, Users, X,
 } from 'lucide-react'
 import './App.css'
-
+import { supabase } from './lib/supabase'
+import { getMyCouple, createCouple, joinCouple } from './lib/couples'
+import {
+  loadCoupleData,
+  saveRecord,
+  deleteRecord as deleteRemoteRecord,
+  subscribeToCouple,
+} from './lib/sync'
 const today = new Date()
 const localDate = (date) => {
   const y = date.getFullYear()
@@ -137,17 +144,19 @@ const dateOrdinal = (value) => {
 }
 
 function App() {
+    const [authUser, setAuthUser] = useState(null)
+  const [couple, setCouple] = useState(null)
+  const [authLoading, setAuthLoading] = useState(true)
+  const [remoteReady, setRemoteReady] = useState(false)
+  const syncedDataRef = useRef(null)
+  const syncQueueRef = useRef(Promise.resolve())
+  const setupUserRef = useRef(null)
   const [events, setEvents] = useState(() => readCollection('together-events', initialEvents, sampleEventTranslations))
   const [items, setItems] = useState(() => readCollection('together-shopping', initialItems, sampleItemTranslations))
   const [purchaseHistory, setPurchaseHistory] = useState(() => readStorage('together-shopping-history', []))
   const [tasks, setTasks] = useState(() => readCollection('together-tasks', initialTasks, sampleTaskTranslations))
-  const [accounts, setAccounts] = useState(() => readStorage('together-accounts', []))
   const [countdown, setCountdown] = useState(() => readStorage('together-countdown', null))
-  const [user, setUser] = useState(() => {
-    const saved = readStorage('together-user', { name: 'Illés Levente', email: 'sam@example.com', partner: 'Tóth Áron' })
-    if (saved?.email === 'sam@example.com') return { id: 'demo-profile', name: 'Illés Levente', email: 'sam@example.com', partner: 'Tóth Áron' }
-    return saved
-  })
+  const [user, setUser] = useState(null)
   const [activePage, setActivePage] = useState('home')
   const [darkMode, setDarkMode] = useState(() => readStorage('together-dark', false))
   const [month, setMonth] = useState(() => new Date(today.getFullYear(), today.getMonth(), 1))
@@ -161,15 +170,246 @@ function App() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
   const [spaceOpen, setSpaceOpen] = useState(false)
 
-  useEffect(() => saveStorage('together-events', events), [events])
-  useEffect(() => saveStorage('together-shopping', items), [items])
-  useEffect(() => saveStorage('together-shopping-history', purchaseHistory), [purchaseHistory])
-  useEffect(() => saveStorage('together-tasks', tasks), [tasks])
-  useEffect(() => saveStorage('together-accounts', accounts), [accounts])
-  useEffect(() => saveStorage('together-user', user), [user])
-  useEffect(() => saveStorage('together-dark', darkMode), [darkMode])
-  useEffect(() => saveStorage('together-home-order', homeOrder), [homeOrder])
-  useEffect(() => saveStorage('together-countdown', countdown), [countdown])
+  useEffect(() => {
+  if (!authUser) saveStorage('together-events', events)
+}, [events, authUser])
+    useEffect(() => {
+    let mounted = true
+
+    supabase.auth.getSession().then(({ data, error }) => {
+      if (!mounted) return
+
+      if (error) {
+        console.error('Munkamenet betöltési hiba:', error)
+      }
+
+      setAuthUser(data?.session?.user || null)
+      setAuthLoading(false)
+    })
+
+    const {
+      data: { subscription },
+    } = supabase.auth.onAuthStateChange((_event, session) => {
+      setAuthUser(session?.user || null)
+    })
+
+    return () => {
+      mounted = false
+      subscription.unsubscribe()
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!authUser) {
+      setCouple(null)
+      setUser(null)
+      setRemoteReady(false)
+      setupUserRef.current = null
+      return
+    }
+
+    let active = true
+
+    const loadAccount = async () => {
+      try {
+        let myCouple = await getMyCouple(authUser.id)
+        const metadata = authUser.user_metadata || {}
+
+        // If email confirmation delayed signup, finish creating/joining the couple after first login.
+        if (!myCouple && metadata.pending_couple_setup === true && setupUserRef.current !== authUser.id) {
+          setupUserRef.current = authUser.id
+          const displayName = (metadata.display_name || authUser.email || '').trim()
+          const inviteCode = (metadata.pending_invite_code || '').trim()
+
+          if (inviteCode) await joinCouple(inviteCode, displayName)
+          else await createCouple(displayName)
+
+          const { error: metadataError } = await supabase.auth.updateUser({
+            data: {
+              ...metadata,
+              pending_couple_setup: false,
+              pending_invite_code: null,
+            },
+          })
+          if (metadataError) console.warn('A regisztrációs állapot lezárása nem sikerült:', metadataError)
+
+          myCouple = await getMyCouple(authUser.id)
+          if (!myCouple) throw new Error('A közös tér létrejött, de nem sikerült betölteni.')
+          setToast('Elkészült a közös teretek! ❤️')
+        }
+
+        if (!active) return
+
+        setCouple(myCouple)
+        setUser({
+          id: authUser.id,
+          name: myCouple?.displayName || metadata.display_name || authUser.email || '',
+          email: authUser.email || '',
+          partner: myCouple?.partnerName || '',
+        })
+
+        if (!myCouple) {
+          setRemoteReady(false)
+          setToast('A fiókhoz még nincs közös tér. Regisztrációkor hozzatok létre egyet vagy használjatok meghívókódot.')
+        }
+      } catch (error) {
+        console.error('Közös tér betöltési hiba:', error)
+        if (active) setToast(error.message || 'Nem sikerült betölteni a közös teret.')
+        setupUserRef.current = null
+      }
+    }
+
+    loadAccount()
+
+    return () => {
+      active = false
+    }
+  }, [authUser])
+  useEffect(() => {
+  if (!authUser) saveStorage('together-shopping', items)
+}, [items, authUser])
+useEffect(() => {
+  if (!authUser || !couple?.coupleId) {
+    setRemoteReady(false)
+    syncedDataRef.current = null
+    return
+  }
+
+  let active = true
+  let unsubscribe = null
+
+  const startSync = async () => {
+    try {
+      setRemoteReady(false)
+      const data = await loadCoupleData(couple.coupleId, authUser.id, couple.partnerId)
+      if (!active) return
+
+      const initialSnapshot = {
+        events: data.events || [],
+        items: data.items || [],
+        purchaseHistory: data.purchaseHistory || [],
+        tasks: data.tasks || [],
+        countdown: data.countdown ? [data.countdown] : [],
+      }
+      syncedDataRef.current = initialSnapshot
+
+      setEvents(initialSnapshot.events)
+      setItems(initialSnapshot.items)
+      setPurchaseHistory(initialSnapshot.purchaseHistory)
+      setTasks(initialSnapshot.tasks)
+      setCountdown(data.countdown || null)
+      setRemoteReady(true)
+
+      unsubscribe = subscribeToCouple(couple.coupleId, change => {
+        if (!active) return
+        const { collection, event, record, oldId } = change
+        const isDelete = event === 'DELETE'
+
+        if (collection === 'countdown') {
+          if (syncedDataRef.current) {
+            syncedDataRef.current.countdown = isDelete ? [] : record ? [record] : []
+          }
+          setCountdown(isDelete ? null : record || null)
+          return
+        }
+
+        const setters = {
+          events: setEvents,
+          items: setItems,
+          purchaseHistory: setPurchaseHistory,
+          tasks: setTasks,
+        }
+        const setter = setters[collection]
+        if (!setter) return
+
+        if (syncedDataRef.current) {
+          const previous = syncedDataRef.current[collection] || []
+          syncedDataRef.current[collection] = isDelete
+            ? previous.filter(item => String(item.id) !== String(oldId))
+            : record
+              ? [...previous.filter(item => String(item.id) !== String(record.id)), record]
+              : previous
+        }
+
+        setter(current => {
+          if (isDelete) return current.filter(item => String(item.id) !== String(oldId))
+          if (!record) return current
+          const exists = current.some(item => String(item.id) === String(record.id))
+          return exists
+            ? current.map(item => String(item.id) === String(record.id) ? record : item)
+            : [...current, record]
+        })
+      })
+    } catch (error) {
+      console.error('Közös adatok betöltési hiba:', error)
+      if (active) {
+        setRemoteReady(false)
+        setToast('Nem sikerült betölteni a közös adatokat. Ellenőrizd az internetkapcsolatot.')
+      }
+    }
+  }
+
+  startSync()
+
+  return () => {
+    active = false
+    if (unsubscribe) unsubscribe()
+  }
+}, [authUser?.id, couple?.coupleId])
+
+// Persist only the changes made after the initial remote load. Demo data is never uploaded.
+useEffect(() => {
+  if (!authUser || !couple?.coupleId || !remoteReady || !syncedDataRef.current) return
+
+  const collections = [
+    { key: 'events', table: 'events', records: events },
+    { key: 'items', table: 'shopping_items', records: items },
+    { key: 'purchaseHistory', table: 'purchase_history', records: purchaseHistory },
+    { key: 'tasks', table: 'tasks', records: tasks },
+    { key: 'countdown', table: 'countdowns', records: countdown ? [countdown] : [] },
+  ]
+
+  syncQueueRef.current = syncQueueRef.current.then(async () => {
+    if (!syncedDataRef.current) return
+
+    for (const collection of collections) {
+      const previous = syncedDataRef.current[collection.key] || []
+      const current = collection.records
+
+      for (const record of current) {
+        const oldRecord = previous.find(item => String(item.id) === String(record.id))
+        if (oldRecord && JSON.stringify(oldRecord) === JSON.stringify(record)) continue
+
+        await saveRecord(collection.table, record, couple.coupleId, authUser.id)
+      }
+
+      for (const oldRecord of previous) {
+        const stillExists = current.some(item => String(item.id) === String(oldRecord.id))
+        if (!stillExists) {
+          await deleteRemoteRecord(collection.table, oldRecord.id, couple.coupleId)
+        }
+      }
+
+      if (syncedDataRef.current) syncedDataRef.current[collection.key] = current
+    }
+  }).catch(error => {
+    console.error('Supabase mentési hiba:', error)
+    setToast('Nem sikerült menteni a közös adatokat. Ellenőrizd az internetkapcsolatot.')
+  })
+}, [events, items, purchaseHistory, tasks, countdown, authUser?.id, couple?.coupleId, remoteReady])
+useEffect(() => {
+  if (!authUser) saveStorage('together-shopping-history', purchaseHistory)
+}, [purchaseHistory, authUser])
+
+useEffect(() => {
+  if (!authUser) saveStorage('together-tasks', tasks)
+}, [tasks, authUser])
+
+useEffect(() => {
+  if (!authUser) saveStorage('together-countdown', countdown)
+}, [countdown, authUser])
+  useEffect(() => { saveStorage('together-dark', darkMode) }, [darkMode])
+  useEffect(() => { saveStorage('together-home-order', homeOrder) }, [homeOrder])
   useEffect(() => () => window.clearTimeout(closeTimer.current), [])
   useEffect(() => {
     if (!toast) return undefined
@@ -180,6 +420,10 @@ function App() {
   const completedItems = items.filter((item) => item.done).length
   const pendingTasks = tasks.filter((task) => !task.done)
   const upcomingEvents = [...events].sort((a, b) => `${a.date}${a.time}`.localeCompare(`${b.date}${b.time}`))
+  const displayTasks = tasks.map(task => ({
+    ...task,
+    assignee: task.assigneeId ? (task.assigneeId === authUser?.id ? 'You' : 'Alex') : task.assignee,
+  }))
   const pageTitle = navItems.find((item) => item.id === activePage)?.label || 'Kezdőlap'
   const openModal = (type, record = null) => {
     window.clearTimeout(closeTimer.current)
@@ -203,6 +447,7 @@ function App() {
       ;[next[currentIndex], next[nextIndex]] = [next[nextIndex], next[currentIndex]]
       return next
     })
+
   }
   const switchPage = (page) => {
     setActivePage(page)
@@ -239,7 +484,11 @@ function App() {
     setToast(item.id ? 'Tétel frissítve' : 'Felkerült a bevásárlólistára')
   }
   const saveTask = (task) => {
-    setTasks((current) => task.id ? current.map((entry) => entry.id === task.id ? task : entry) : [...current, { ...task, id: makeId(), done: false }])
+    const savedTask = {
+      ...task,
+      assigneeId: task.assignee === 'You' ? authUser?.id || null : couple?.partnerId || null,
+    }
+    setTasks((current) => task.id ? current.map((entry) => entry.id === task.id ? savedTask : entry) : [...current, { ...savedTask, id: makeId(), done: false }])
     closeModal()
     setToast(task.id ? 'Teendő frissítve' : 'Teendő hozzáadva')
   }
@@ -338,38 +587,104 @@ function App() {
     setToast('A tétel törölve a vásárlási előzményekből.')
   }
   const toggleTask = (id) => setTasks((current) => current.map((task) => task.id === id ? { ...task, done: !task.done } : task))
-  const authenticate = (form, mode) => {
-    if (mode === 'register') {
-      if (accounts.some((account) => account.email.toLowerCase() === form.email.toLowerCase())) {
-        setToast('Már létezik fiók ezzel az e-mail-címmel.')
-        return
-      }
-      const newAccount = { id: makeId(), name: form.name.trim(), email: form.email.trim(), password: form.password, partner: form.partner.trim() || 'A párod' }
-      setAccounts((current) => [...current, newAccount])
-      setUser({ id: newAccount.id, name: newAccount.name, email: newAccount.email, partner: newAccount.partner })
-    } else {
-      const found = accounts.find((account) => account.email.toLowerCase() === form.email.toLowerCase() && account.password === form.password)
-      if (!found && !(form.email === 'sam@example.com' && form.password === 'together')) {
-        setToast('Nem találtunk ilyen e-mail-című fiókot vagy hibás a jelszó.')
-        return
-      }
-      setUser(found
-        ? { id: getProfileId(found), name: found.name, email: found.email, partner: found.partner }
-        : { id: 'demo-profile', name: 'Illés Levente', email: 'sam@example.com', partner: 'Tóth Áron' })
+ 
+const authenticate = async (form, mode) => {
+  try {
+    const email = form.email.trim().toLowerCase()
+
+    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      setToast('Adj meg egy érvényes e-mail-címet.')
+      return
     }
+
+    if (mode === 'register') {
+      const displayName = form.name.trim()
+      if (!displayName) {
+        setToast('Add meg a nevedet!')
+        return
+      }
+      if (form.password.length < 6) {
+        setToast('A jelszó legalább 6 karakterből álljon.')
+        return
+      }
+
+      const { data, error } = await supabase.auth.signUp({
+        email,
+        password: form.password,
+        options: {
+          data: {
+            display_name: displayName,
+            pending_couple_setup: true,
+            pending_invite_code: form.inviteCode?.trim().toUpperCase() || null,
+          },
+        },
+      })
+      if (error) throw error
+
+      closeModal()
+      if (!data.session) {
+        setToast('Regisztráció sikeres! Erősítsd meg az e-mail-címedet, majd jelentkezz be. A közös tér beállítása utána automatikusan folytatódik.')
+        return
+      }
+
+      setAuthUser(data.user)
+      setToast('Fiók létrehozva. Beállítjuk a közös tereteket…')
+      return
+    }
+
+    const { data, error } = await supabase.auth.signInWithPassword({ email, password: form.password })
+    if (error) throw error
+
+    setAuthUser(data.user)
     closeModal()
-    setToast(mode === 'register' ? 'Elkészült a fiókod.' : 'Örülünk, hogy visszatértél!')
+    setToast('Sikeres bejelentkezés! Betöltjük a közös tereteket…')
+  } catch (error) {
+    console.error('Hitelesítési hiba:', error)
+    setToast(error.message || 'Hiba történt. Kérlek, próbáld újra.')
   }
-  const saveProfile = (profile) => {
-    const currentEmail = user?.email
-    if (accounts.some((account) => account.email.toLowerCase() === profile.email.toLowerCase() && account.email.toLowerCase() !== currentEmail?.toLowerCase())) {
-      setToast('Már tartozik fiók ehhez az e-mail-címhez.')
+}
+
+  const saveProfile = async (profile) => {
+    if (!authUser) {
+      setToast('A profil módosításához előbb jelentkezz be.')
       return false
     }
-    setUser(profile)
-    setAccounts((current) => current.map((account) => account.email.toLowerCase() === currentEmail?.toLowerCase() ? { ...account, ...profile } : account))
-    setToast('A profiladataid elmentettük.')
-    return true
+
+    const displayName = profile.name.trim()
+    if (!displayName) {
+      setToast('A neved nem lehet üres.')
+      return false
+    }
+
+    try {
+      const { error: nameError } = await supabase.rpc('update_my_display_name', {
+        p_display_name: displayName,
+      })
+      if (nameError) throw nameError
+
+      const { error: metadataError } = await supabase.auth.updateUser({
+        data: { display_name: displayName },
+      })
+      if (metadataError) throw metadataError
+
+      setUser(current => ({ ...current, name: displayName }))
+      setCouple(current => current ? { ...current, displayName } : current)
+
+      if (profile.email.trim().toLowerCase() !== (authUser.email || '').toLowerCase()) {
+        const { error: emailError } = await supabase.auth.updateUser({
+          email: profile.email.trim().toLowerCase(),
+        })
+        if (emailError) throw emailError
+        setToast('A neved mentve. Az új e-mail-cím használatához erősítsd meg a Supabase által küldött levelet.')
+      } else {
+        setToast('A profilneved frissítve.')
+      }
+      return true
+    } catch (error) {
+      console.error('Profilmentési hiba:', error)
+      setToast(error.message || 'Nem sikerült menteni a profilodat.')
+      return false
+    }
   }
 
   return (
@@ -424,11 +739,25 @@ function App() {
         </header>
 
         <div className="page-content">
-          {activePage === 'home' && <HomePage user={user} events={upcomingEvents} items={items} tasks={tasks} completedItems={completedItems} countdown={countdown} onEditCountdown={() => openModal('countdown', countdown)} onNavigate={switchPage} onAddEvent={() => openModal('event')} onAddTask={() => openModal('task')} onToggleTask={toggleTask} homeOrder={homeOrder} onMoveCard={moveHomeCard} reordering={reorderingHome} onToggleReordering={() => setReorderingHome(!reorderingHome)} />}
+          {activePage === 'home' && <HomePage user={user} syncReady={Boolean(authUser && couple?.coupleId && remoteReady)} events={upcomingEvents} items={items} tasks={displayTasks} completedItems={completedItems} countdown={countdown} onEditCountdown={() => openModal('countdown', countdown)} onNavigate={switchPage} onAddEvent={() => openModal('event')} onAddTask={() => openModal('task')} onToggleTask={toggleTask} homeOrder={homeOrder} onMoveCard={moveHomeCard} reordering={reorderingHome} onToggleReordering={() => setReorderingHome(!reorderingHome)} />}
           {activePage === 'calendar' && <CalendarPage events={events} month={month} setMonth={setMonth} mode={calendarMode} setMode={setCalendarMode} onAdd={() => openModal('event')} onEdit={(event) => openModal('event', event)} />}
-          {activePage === 'shopping' && <ShoppingPage items={items} completedItems={completedItems} purchaseHistory={purchaseHistory} filter={shoppingFilter} setFilter={setShoppingFilter} onAdd={() => openModal('item')} onEdit={(item) => openModal('item', item)} onToggle={toggleItem} onAddPurchased={addPurchasedItem} onReturnPurchase={returnPurchaseToList} onDeletePurchase={deletePurchase} onClear={() => { setItems((current) => current.filter((item) => !item.done)); setToast('A kipipált tételek törölve; az előzmények megmaradtak.') }} />}
-          {activePage === 'tasks' && <TasksPage tasks={tasks} user={user} onAdd={() => openModal('task')} onEdit={(task) => openModal('task', task)} onToggle={toggleTask} />}
-          {activePage === 'profile' && <ProfilePage user={user} darkMode={darkMode} setDarkMode={setDarkMode} onSaveProfile={saveProfile} onSignOut={() => { setUser(null); openAuthModal('login') }} onLogin={() => openAuthModal('login')} onRegister={() => openAuthModal('register')} />}
+          {activePage === 'shopping' && <ShoppingPage syncReady={Boolean(authUser && couple?.coupleId && remoteReady)} items={items} completedItems={completedItems} purchaseHistory={purchaseHistory} filter={shoppingFilter} setFilter={setShoppingFilter} onAdd={() => openModal('item')} onEdit={(item) => openModal('item', item)} onToggle={toggleItem} onAddPurchased={addPurchasedItem} onReturnPurchase={returnPurchaseToList} onDeletePurchase={deletePurchase} onClear={() => { setItems((current) => current.filter((item) => !item.done)); setToast('A kipipált tételek törölve; az előzmények megmaradtak.') }} />}
+          {activePage === 'tasks' && <TasksPage syncReady={Boolean(authUser && couple?.coupleId && remoteReady)} tasks={displayTasks} user={user} onAdd={() => openModal('task')} onEdit={(task) => openModal('task', task)} onToggle={toggleTask} />}
+          {activePage === 'profile' && <ProfilePage user={user} inviteCode={couple?.inviteCode || ''} syncReady={Boolean(authUser && couple?.coupleId && remoteReady)} darkMode={darkMode} setDarkMode={setDarkMode} onSaveProfile={saveProfile} onSignOut={async () => {
+            const { error } = await supabase.auth.signOut()
+            if (error) { setToast(error.message || 'Nem sikerült kijelentkezni.'); return }
+            setUser(null)
+            setCouple(null)
+            setRemoteReady(false)
+            syncedDataRef.current = null
+            setEvents(initialEvents)
+            setItems(initialItems)
+            setPurchaseHistory([])
+            setTasks(initialTasks)
+            setCountdown(null)
+            setActivePage('home')
+            openAuthModal('login')
+          }} onLogin={() => openAuthModal('login')} onRegister={async () => { if (authUser) await supabase.auth.signOut(); openAuthModal('register') }} />}
         </div>
       </main>
       <nav className="mobile-nav" aria-label="Mobilnavigáció">
@@ -445,7 +774,7 @@ function PageHeading({ eyebrow, title, description, children }) {
   return <div className="page-heading"><div><div className="eyebrow">{eyebrow}</div><h1>{title}</h1>{description && <p>{description}</p>}</div>{children && <div className="heading-actions">{children}</div>}</div>
 }
 
-function HomePage({ user, events, items, tasks, completedItems, countdown, onEditCountdown, onNavigate, onAddEvent, onAddTask, onToggleTask, homeOrder, onMoveCard, reordering, onToggleReordering }) {
+function HomePage({ user, syncReady, events, items, tasks, completedItems, countdown, onEditCountdown, onNavigate, onAddEvent, onAddTask, onToggleTask, homeOrder, onMoveCard, reordering, onToggleReordering }) {
   const firstName = getFirstName(user?.name)
   const remaining = items.length - completedItems
   const orderControls = (id) => <CardOrderControls id={id} order={homeOrder} onMove={onMoveCard} visible={reordering} />
@@ -479,13 +808,14 @@ function HomePage({ user, events, items, tasks, completedItems, countdown, onEdi
       <section className="welcome-card">
         <div className="welcome-content"><span className="welcome-kicker"><Heart size={13} fill="currentColor" /> A KÖZÖS TERETEK</span><h2>Legyen helye<br />a szép dolgoknak.</h2><p>Nagy tervek, apró teendők és minden, ami a kettő között van — itt mindennek jut hely.</p><button type="button" className="welcome-button" onClick={() => onNavigate('calendar')}>Tervezzetek valami szépet <ArrowRight size={16} /></button></div>
         <div className="welcome-art" aria-hidden="true"><div className="art-sun" /><div className="art-orbit orbit-one" /><div className="art-orbit orbit-two" /><div className="art-heart"><Heart size={50} fill="currentColor" strokeWidth={1.2} /></div><span className="art-star star-one">✦</span><span className="art-star star-two">✧</span><span className="art-plant">〰</span></div>
-        <div className="welcome-footer"><span><span className="status-dot" /> CSAK NEKTEK</span><span>Mentve ezen az eszközön</span></div>
+        <div className="welcome-footer"><span><span className="status-dot" /> CSAK NEKTEK</span><span>{syncReady ? 'Mentve a közös térben' : 'Helyi előnézet'}</span></div>
       </section>
       <div className="overview-grid">
         {homeOrder.map((id) => <div key={id} className={`home-order-card home-order-${id}`}>{cards[id]}</div>)}
       </div>
-      <div className="local-note"><CircleHelp size={14} /><span>A terveitek csak ezen az eszközön vannak elmentve, a párod telefonjával még nem szinkronizálódnak.</span></div>
+      <div className="local-note"><CircleHelp size={14} /><span>{syncReady ? 'A közös adatok a párod eszközén is elérhetők.' : 'Jelentkezzetek be, és hozzatok létre közös teret az eszközök közötti szinkronizáláshoz.'}</span></div>
     </div>
+
   )
 }
 
@@ -577,7 +907,7 @@ function CalendarPage({ events, month, setMonth, mode, setMode, onAdd, onEdit })
   )
 }
 
-function ShoppingPage({ items, completedItems, purchaseHistory, filter, setFilter, onAdd, onEdit, onToggle, onAddPurchased, onReturnPurchase, onDeletePurchase, onClear }) {
+function ShoppingPage({ syncReady, items, completedItems, purchaseHistory, filter, setFilter, onAdd, onEdit, onToggle, onAddPurchased, onReturnPurchase, onDeletePurchase, onClear }) {
   const [sortByName, setSortByName] = useState(false)
   const [expandedDates, setExpandedDates] = useState(() => new Set())
   const [addingToDate, setAddingToDate] = useState('')
@@ -651,7 +981,7 @@ function ShoppingPage({ items, completedItems, purchaseHistory, filter, setFilte
         })}</div> : <div className="purchase-history-empty">A kipipált tételek vásárlási napként jelennek meg itt.</div>}
       </section>
     </section>
-    <aside className="shopping-side"><section className="surface-card basket-card"><div className="basket-illustration"><ShoppingBasket size={31} strokeWidth={1.4} /></div><div className="card-kicker">BEVÁSÁRLÁSI TIPPEK</div><h3>Jó dolgok<br />kerülnek a listára.</h3><p>Vásárlás közben pipáljátok ki a tételeket. Ezen az eszközön mindketten látjátok a közös listát.</p><div className="basket-bottom"><span>Közös lista</span><span><span className="status-dot" /> Naprakész</span></div></section><div className="local-note compact-note"><CircleHelp size={14} /><span>A lista csak ezen az eszközön van elmentve, más eszközökkel még nem szinkronizálódik.</span></div></aside></div>
+    <aside className="shopping-side"><section className="surface-card basket-card"><div className="basket-illustration"><ShoppingBasket size={31} strokeWidth={1.4} /></div><div className="card-kicker">BEVÁSÁRLÁSI TIPPEK</div><h3>Jó dolgok<br />kerülnek a listára.</h3><p>Vásárlás közben pipáljátok ki a tételeket. A közös lista a bejelentkezett fiókotokhoz tartozik.</p><div className="basket-bottom"><span>Közös lista</span><span><span className="status-dot" /> Naprakész</span></div></section><div className="local-note compact-note"><CircleHelp size={14} /><span>{syncReady ? 'A lista szinkronizálva van a közös térrel.' : 'A lista jelenleg csak helyi előnézet. A közös szinkronizáláshoz jelentkezzetek be.'}</span></div></aside></div>
   </div>
 }
 
@@ -659,7 +989,7 @@ function ShoppingRow({ item, onToggle, onEdit }) {
   return <div className={`shopping-row${item.done ? ' shopping-row-done' : ''}`}><button type="button" className={`shopping-check${item.done ? ' checked' : ''}`} aria-label={item.done ? `${item.name} visszajelölése` : `${item.name} kipipálása`} onClick={() => onToggle(item.id)}>{item.done && <Check size={14} />}</button><button type="button" className="shopping-item-copy" onClick={() => onEdit(item)}><strong>{item.name}</strong><span>{formatShoppingCategory(item.category)}</span></button><button type="button" className="more-button" aria-label={`${item.name} szerkesztése`} onClick={() => onEdit(item)}><MoreHorizontal size={19} /></button></div>
 }
 
-function TasksPage({ tasks, user, onAdd, onEdit, onToggle }) {
+function TasksPage({ syncReady, tasks, user, onAdd, onEdit, onToggle }) {
   const [activeTab, setActiveTab] = useState('tasks')
   const [assigneeFilter, setAssigneeFilter] = useState('all')
   const youName = user?.name ? getFirstName(user.name) : 'Te'
@@ -708,7 +1038,7 @@ function TasksPage({ tasks, user, onAdd, onEdit, onToggle }) {
         </div>
       </div>
     </section>}
-    <div className="local-note"><CircleHelp size={14} /><span>A teendők csak ezen az eszközön vannak elmentve, más eszközökkel még nem szinkronizálódnak.</span></div>
+    <div className="local-note"><CircleHelp size={14} /><span>{syncReady ? 'A teendők szinkronizálva vannak a közös térrel.' : 'A teendők jelenleg csak helyi előnézetben láthatók. Jelentkezzetek be a közös szinkronizáláshoz.'}</span></div>
   </div>
 }
 
@@ -717,7 +1047,7 @@ function FullTaskRow({ task, onToggle, onEdit }) {
   return <div className={`full-task-row${task.done ? ' task-done' : ''}`}><button type="button" className={`task-check${task.done ? ' checked' : ''}`} aria-label={task.done ? 'Teendő visszaállítása' : 'Teendő kipipálása'} onClick={() => onToggle(task.id)}>{task.done && <Check size={13} />}</button><button type="button" className="full-task-copy" onClick={() => onEdit(task)}><strong>{task.title}</strong><span className={isOverdue ? 'overdue' : ''}><Clock3 size={13} />{isOverdue ? 'Lejárt' : task.due === localDate(today) ? 'Határidő: ma' : `Határidő: ${dateLabel(task.due, { month: 'short', day: 'numeric' })}`}</span></button><span className="assigned-to"><span className={`assignee-pill ${task.assignee === 'You' ? 'assignee-you' : ''}`}>{task.assignee === 'You' ? 'S' : 'Á'}</span><small>{formatAssignee(task.assignee)}</small></span><button type="button" className="more-button" aria-label={`${task.title} szerkesztése`} onClick={() => onEdit(task)}><MoreHorizontal size={19} /></button></div>
 }
 
-function ProfilePage({ user, darkMode, setDarkMode, onSaveProfile, onSignOut, onLogin, onRegister }) {
+function ProfilePage({ user, inviteCode, syncReady, darkMode, setDarkMode, onSaveProfile, onSignOut, onLogin, onRegister }) {
   const [editing, setEditing] = useState(false)
   const [draft, setDraft] = useState({ name: user?.name || '', partner: user?.partner || '', email: user?.email || '' })
   const [error, setError] = useState('')
@@ -727,17 +1057,18 @@ function ProfilePage({ user, darkMode, setDarkMode, onSaveProfile, onSignOut, on
     setError('')
     setEditing(false)
   }
-  const saveEdit = (event) => {
+  const saveEdit = async (event) => {
     event.preventDefault()
-    if (!draft.name.trim() || !draft.partner.trim() || !draft.email.trim()) {
-      setError('Töltsd ki mindhárom mezőt a mentéshez.')
+    if (!draft.name.trim() || !draft.email.trim()) {
+      setError('Add meg a nevedet és az e-mail-címedet.')
       return
     }
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(draft.email.trim())) {
       setError('Ellenőrizd az e-mail-cím formátumát.')
       return
     }
-    if (onSaveProfile({ ...user, name: draft.name.trim(), partner: draft.partner.trim(), email: draft.email.trim() })) {
+    const saved = await onSaveProfile({ ...user, name: draft.name.trim(), email: draft.email.trim() })
+    if (saved) {
       setError('')
       setEditing(false)
     }
@@ -746,12 +1077,12 @@ function ProfilePage({ user, darkMode, setDarkMode, onSaveProfile, onSignOut, on
     <section className="profile-hero surface-card"><div className="profile-cover"><div className="cover-sparkle sparkle-a">✦</div><div className="cover-sparkle sparkle-b">✧</div><div className="cover-heart"><Heart size={36} fill="currentColor" /></div></div><div className="profile-couple"><div className="couple-avatars"><span className="avatar avatar-sam">{getFirstName(user?.name)?.[0] || 'S'}</span><span className="avatar avatar-alex">{getFirstName(user?.partner)?.[0] || 'Á'}</span><span className="couple-heart"><Heart size={15} fill="currentColor" /></span></div><div><h2>{user ? `${user.name} és ${user.partner}` : 'A mi kis világunk'}</h2><p>A közös teretek, csak kettőtöknek.</p></div><button type="button" className="secondary-button" onClick={() => setDarkMode(!darkMode)}>{darkMode ? <Sun size={16} /> : <Moon size={16} />}{darkMode ? 'Világos téma' : 'Sötét téma'}</button></div></section>
     <div className="profile-grid"><section className="surface-card account-card"><div className="card-heading"><div><div className="card-kicker">A FIÓKOD</div><h3>Személyes adatok</h3></div>{user && <button type="button" className="icon-button" aria-label="Személyes adatok szerkesztése" title="Személyes adatok szerkesztése" aria-pressed={editing} onClick={() => { setEditing(!editing); setError(''); setDraft({ name: user.name, partner: user.partner, email: user.email }) }}><Settings2 size={18} /></button>}</div>{user ? editing ? <form className="profile-edit-form" onSubmit={saveEdit} noValidate>
       <label>A te neved<input value={draft.name} onChange={(event) => changeDraft('name', event.target.value)} required /></label>
-      <label>A párod neve<input value={draft.partner} onChange={(event) => changeDraft('partner', event.target.value)} required /></label>
+      <div className="account-detail"><span className="detail-icon"><Heart size={17} /></span><div><small>A párod neve</small><strong>{user.partner || 'Még nincs csatlakozva'}</strong></div></div>
       <label>E-mail<input type="email" value={draft.email} onChange={(event) => changeDraft('email', event.target.value)} required /></label>
       {error && <div className="form-error">{error}</div>}
       <div className="profile-buttons"><button type="button" className="secondary-button" onClick={cancelEdit}>Mégse</button><button type="submit" className="primary-button">Mentés <Check size={15} /></button></div>
-    </form> : <><div className="account-detail"><span className="detail-icon"><Users size={17} /></span><div><small>A te neved</small><strong>{user.name}</strong></div></div><div className="account-detail"><span className="detail-icon"><Heart size={17} /></span><div><small>A párod neve</small><strong>{user.partner}</strong></div></div><div className="account-detail"><span className="detail-icon"><span className="email-symbol">@</span></span><div><small>E-mail</small><strong>{user.email}</strong></div></div><div className="profile-buttons"><button type="button" className="secondary-button" onClick={onSignOut}><LogOut size={15} /> Kijelentkezés</button><button type="button" className="text-button" onClick={onRegister}>Másik fiók létrehozása</button></div></> : <div className="auth-placeholder"><p>Fiók nélkül böngészed a Together alkalmazást. Hozz létre egyet a helyi profilod beállításához.</p><div className="profile-buttons"><button type="button" className="primary-button" onClick={onRegister}>Fiók létrehozása</button><button type="button" className="secondary-button" onClick={onLogin}>Bejelentkezés</button></div></div>}</section><section className="surface-card privacy-card"><div className="privacy-icon"><Heart size={19} /></div><div className="card-kicker">ADATVÉDELMI TUDNIVALÓ</div><h3>A közös teretek csak a tietek.</h3><p>A profilotok és a terveitek ebben a böngészőben tárolódnak. Nem kerülnek szerverre, és más eszközön nem láthatók.</p><div className="privacy-status"><span className="status-dot" /> Ezen az eszközön tárolva</div></section></div>
-    <div className="local-note"><CircleHelp size={14} /><span>A fiókok egyelőre csak helyi mintafiókok. A jelszó nem kerül szerverre, nincs valódi bejelentkezés vagy eszközök közötti szinkronizálás.</span></div>
+    </form> : <><div className="account-detail"><span className="detail-icon"><Users size={17} /></span><div><small>A te neved</small><strong>{user.name}</strong></div></div><div className="account-detail"><span className="detail-icon"><Heart size={17} /></span><div><small>A párod neve</small><strong>{user.partner}</strong></div></div><div className="account-detail"><span className="detail-icon"><span className="email-symbol">@</span></span><div><small>E-mail</small><strong>{user.email}</strong></div></div>{inviteCode && <div className="account-detail"><span className="detail-icon"><Users size={17} /></span><div><small>Meghívókód a párodnak</small><strong>{inviteCode}</strong></div></div>}<div className="profile-buttons"><button type="button" className="secondary-button" onClick={onSignOut}><LogOut size={15} /> Kijelentkezés</button><button type="button" className="text-button" onClick={onRegister}>Másik fiók létrehozása</button></div></> : <div className="auth-placeholder"><p>Fiók nélkül böngészed a Together alkalmazást. Regisztrálj vagy jelentkezz be, hogy létrehozd a közös tereteket.</p><div className="profile-buttons"><button type="button" className="primary-button" onClick={onRegister}>Fiók létrehozása</button><button type="button" className="secondary-button" onClick={onLogin}>Bejelentkezés</button></div></div>}</section><section className="surface-card privacy-card"><div className="privacy-icon"><Heart size={19} /></div><div className="card-kicker">ADATVÉDELMI TUDNIVALÓ</div><h3>A közös teretek csak a tietek.</h3><p>{syncReady ? 'A közös teretek adatai a Supabase-ben tárolódnak, és a másik bejelentkezett tag eszközén is elérhetők.' : 'A közös adatok megosztásához jelentkezzetek be, és kapcsoljátok össze a két fiókot meghívókóddal.'}</p><div className="privacy-status"><span className="status-dot" /> {syncReady ? 'Közös tér szinkronizálva' : 'Nincs aktív közös szinkronizálás'}</div></section></div>
+    <div className="local-note"><CircleHelp size={14} /><span>{syncReady ? 'A bejelentkezés és a közös adatok szinkronizálása aktív.' : 'Vendég módban a módosítások csak ezen az eszközön tárolódnak.'}</span></div>
   </div>
 }
 
@@ -837,6 +1168,7 @@ function WheelPicker({ type, value, onConfirm, onCancel }) {
   </div>
 }
 
+
 function formatPickerDate(value) {
   return new Date(`${value}T12:00:00`).toLocaleDateString('hu-HU', { year: 'numeric', month: 'long', day: 'numeric' })
 }
@@ -849,7 +1181,7 @@ function Modal({ modal, events = [], onClose, onSaveEvent, onSaveItem, onSaveTas
     if (modal.type === 'countdown') return modal.record
       ? { ...modal.record, eventId: modal.record.eventId || 'new' }
       : { title: '', date: offsetDate(30), time: '18:00', eventId: 'new' }
-    return { name: '', email: '', password: '', partner: '' }
+   return { name: '', email: '', password: '', inviteCode: '' }
   })
   const [authMode, setAuthMode] = useState(modal.mode || 'login')
   const [error, setError] = useState('')
@@ -885,8 +1217,20 @@ function Modal({ modal, events = [], onClose, onSaveEvent, onSaveItem, onSaveTas
       {authMode === 'register' && <label>A neved<input autoFocus value={form.name} onChange={(event) => update('name', event.target.value)} placeholder="Például: Illés Levente" required /></label>}
       <label>E-mail<input autoFocus={authMode === 'login'} type="email" value={form.email} onChange={(event) => update('email', event.target.value)} placeholder="nev@pelda.hu" required /></label>
       <label>Jelszó<input type="password" value={form.password} onChange={(event) => update('password', event.target.value)} placeholder={authMode === 'login' ? 'Add meg a jelszavad' : 'Legalább 6 karakter'} required /></label>
-      {authMode === 'register' && <label>A párod neve <span className="optional">(nem kötelező)</span><input value={form.partner} onChange={(event) => update('partner', event.target.value)} placeholder="Például: Tóth Áron" /></label>}
-      {error && <div className="form-error">{error}</div>}<div className="modal-disclaimer">{authMode === 'login' ? <>Próbafiók: <strong>sam@example.com</strong> / <strong>together</strong>. A fiókadatok csak ebben a böngészőben tárolódnak, nincs szerveroldali bejelentkezés.</> : 'A prototípus a fiókadatokat csak ebben a böngészőben tárolja. Nincs szerveroldali bejelentkezés vagy eszközök közötti szinkronizálás.'}</div>
+      {authMode === 'register' && <>
+  <label>
+    Meghívókód <span className="optional">(nem kötelező)</span>
+    <input
+      value={form.inviteCode || ''}
+      onChange={(event) => update('inviteCode', event.target.value.toUpperCase())}
+      placeholder="A párodtól kapott kód"
+    />
+  </label>
+  <div className="modal-disclaimer">
+    Ha üresen hagyod, új közös teret hozol létre. Ha megadod a párod meghívókódját, csatlakozol az ő közös teréhez. E-mail-megerősítés esetén a beállítás az első bejelentkezéskor folytatódik.
+  </div>
+</>}
+     {error && <div className="form-error">{error}</div>}
       <button type="submit" className="primary-button modal-submit">{authMode === 'login' ? 'Bejelentkezés' : 'Fiók létrehozása'} <ArrowRight size={16} /></button>
       <button type="button" className="auth-switch" onClick={() => { setError(''); setAuthMode(authMode === 'login' ? 'register' : 'login') }}>{authMode === 'login' ? 'Új vagy itt? Hozz létre egy fiókot' : 'Már van fiókod? Jelentkezz be'}</button>
     </form> : <form className="modal-form" onSubmit={submit}>
