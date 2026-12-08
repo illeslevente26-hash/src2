@@ -697,3 +697,15 @@ html:has(.app-shell.dark) {
     .modal-form input, .modal-form textarea, .profile-edit-form input, .purchase-add-form input { font-size: 16px; }
   }
 }
+/* iPhone: éles, nem áttetsző felső fejléc */
+.topbar {
+  background: #ffffff !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+.dark .topbar {
+  background: #1a2837 !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
