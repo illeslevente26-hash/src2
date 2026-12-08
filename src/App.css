@@ -1,3 +1,18 @@
+/* iOS standalone/PWA safe-area background follows the active app theme. */
+html, body, #root {
+  min-height: 100%;
+}
+
+html, body {
+  background-color: #ffffff;
+}
+
+body:has(.app-shell.dark),
+body:has(.app-shell.dark) #root,
+html:has(.app-shell.dark) {
+  background-color: #1a2837;
+}
+
 :root {
   --ink: #263648;
   --muted: #8290a1;
@@ -473,7 +488,7 @@
 .dark .nav-link { color: #a6b4c3; }
 .dark .nav-link.active { color: #a9c9ed; background: #263c52; }
 .dark .nav-link:hover, .dark .icon-button:hover { background: #26394d; }
-.dark .topbar { background: #1a2837ed; }
+.dark .topbar { background: #1a2837; }
 .dark .breadcrumbs strong, .dark .page-heading h1, .dark .card-heading h3, .dark .shopping-card-top h3, .dark .month-switch h2, .dark .basket-card h3, .dark .task-together-card h3, .dark .privacy-card h3, .dark .profile-couple h2, .dark .modal-heading h2 { color: #d9e4ef; }
 .dark .welcome-card { background: linear-gradient(110deg,#263a50,#2b3d52 60%,#293744); }
 .dark .welcome-content h2 { color: #dce8f4; }
